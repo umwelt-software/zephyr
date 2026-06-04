@@ -27,11 +27,22 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/mbox.h>
 #include <zephyr/drivers/interrupt_controller/intc_esp32.h>
+#if defined(CONFIG_SOC_SERIES_ESP32)
+#include <zephyr/dt-bindings/interrupt-controller/esp-xtensa-intmux.h>
+#elif defined(CONFIG_SOC_SERIES_ESP32S3)
+#include <zephyr/dt-bindings/interrupt-controller/esp32s3-xtensa-intmux.h>
+#endif
 #include <soc.h>
 #include <zephyr/sys/atomic.h>
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(mbox_esp32, CONFIG_MBOX_LOG_LEVEL);
+
+#if defined(CONFIG_SOC_SERIES_ESP32) || defined(CONFIG_SOC_SERIES_ESP32S3)
+#define ESP32_MBOX_HAS_SELECTABLE_FROM_CPU_INTR 1
+#else
+#define ESP32_MBOX_HAS_SELECTABLE_FROM_CPU_INTR 0
+#endif
 
 #define ESP32_MBOX_LOCK_FREE_VAL 0xB33FFFFF
 #define ESP32_MBOX_NOOP_VAL      0xFF
@@ -67,6 +78,89 @@ struct esp32_mbox_data {
 
 static void esp32_mbox_isr(const struct device *dev);
 
+#if ESP32_MBOX_HAS_SELECTABLE_FROM_CPU_INTR
+static bool esp32_mbox_from_cpu_intr_reg(int irq_source, uint32_t *reg, uint32_t *mask)
+{
+	switch (irq_source) {
+	case FROM_CPU_INTR0_SOURCE:
+#if defined(CONFIG_SOC_SERIES_ESP32)
+		*reg = DPORT_CPU_INTR_FROM_CPU_0_REG;
+		*mask = DPORT_CPU_INTR_FROM_CPU_0;
+#elif defined(CONFIG_SOC_SERIES_ESP32S3)
+		*reg = SYSTEM_CPU_INTR_FROM_CPU_0_REG;
+		*mask = SYSTEM_CPU_INTR_FROM_CPU_0;
+#endif
+		return true;
+	case FROM_CPU_INTR1_SOURCE:
+#if defined(CONFIG_SOC_SERIES_ESP32)
+		*reg = DPORT_CPU_INTR_FROM_CPU_1_REG;
+		*mask = DPORT_CPU_INTR_FROM_CPU_1;
+#elif defined(CONFIG_SOC_SERIES_ESP32S3)
+		*reg = SYSTEM_CPU_INTR_FROM_CPU_1_REG;
+		*mask = SYSTEM_CPU_INTR_FROM_CPU_1;
+#endif
+		return true;
+	case FROM_CPU_INTR2_SOURCE:
+#if defined(CONFIG_SOC_SERIES_ESP32)
+		*reg = DPORT_CPU_INTR_FROM_CPU_2_REG;
+		*mask = DPORT_CPU_INTR_FROM_CPU_2;
+#elif defined(CONFIG_SOC_SERIES_ESP32S3)
+		*reg = SYSTEM_CPU_INTR_FROM_CPU_2_REG;
+		*mask = SYSTEM_CPU_INTR_FROM_CPU_2;
+#endif
+		return true;
+	case FROM_CPU_INTR3_SOURCE:
+#if defined(CONFIG_SOC_SERIES_ESP32)
+		*reg = DPORT_CPU_INTR_FROM_CPU_3_REG;
+		*mask = DPORT_CPU_INTR_FROM_CPU_3;
+#elif defined(CONFIG_SOC_SERIES_ESP32S3)
+		*reg = SYSTEM_CPU_INTR_FROM_CPU_3_REG;
+		*mask = SYSTEM_CPU_INTR_FROM_CPU_3;
+#endif
+		return true;
+	default:
+		return false;
+	}
+}
+
+static void esp32_mbox_write_intr_reg(uint32_t reg, uint32_t value)
+{
+#if defined(CONFIG_SOC_SERIES_ESP32)
+	DPORT_WRITE_PERI_REG(reg, value);
+#elif defined(CONFIG_SOC_SERIES_ESP32S3)
+	WRITE_PERI_REG(reg, value);
+#endif
+}
+
+static bool esp32_mbox_validate_irq_source(int irq_source)
+{
+	uint32_t reg;
+	uint32_t mask;
+
+	return esp32_mbox_from_cpu_intr_reg(irq_source, &reg, &mask);
+}
+
+static void esp32_mbox_clear_irq_source(int irq_source)
+{
+	uint32_t reg;
+	uint32_t mask;
+
+	if (esp32_mbox_from_cpu_intr_reg(irq_source, &reg, &mask)) {
+		esp32_mbox_write_intr_reg(reg, 0);
+	}
+}
+
+static void esp32_mbox_trigger_irq_source(int irq_source)
+{
+	uint32_t reg;
+	uint32_t mask;
+
+	if (esp32_mbox_from_cpu_intr_reg(irq_source, &reg, &mask)) {
+		esp32_mbox_write_intr_reg(reg, mask);
+	}
+}
+#endif
+
 #if defined(CONFIG_SOC_ESP32C5_LPCORE) || defined(CONFIG_SOC_ESP32C6_LPCORE)
 static const struct device *s_mbox_dev;
 
@@ -84,27 +178,27 @@ void ulp_lp_core_lp_pmu_intr_handler(void)
 IRAM_ATTR static void esp32_mbox_isr(const struct device *dev)
 {
 	struct esp32_mbox_data *dev_data = (struct esp32_mbox_data *)dev->data;
+#if ESP32_MBOX_HAS_SELECTABLE_FROM_CPU_INTR
+	const struct esp32_mbox_config *cfg = (const struct esp32_mbox_config *)dev->config;
+#endif
 	struct mbox_msg msg;
 	uint32_t core_id = dev_data->this_core_id;
 
 	/* clear interrupt flag */
+#if ESP32_MBOX_HAS_SELECTABLE_FROM_CPU_INTR
+	esp32_mbox_clear_irq_source((core_id == 0) ? cfg->irq_source_pro_cpu :
+					       cfg->irq_source_app_cpu);
+#else
 	if (core_id == 0) {
-#if defined(CONFIG_SOC_SERIES_ESP32)
-		DPORT_WRITE_PERI_REG(DPORT_CPU_INTR_FROM_CPU_0_REG, 0);
-#elif defined(CONFIG_SOC_SERIES_ESP32S3)
-		WRITE_PERI_REG(SYSTEM_CPU_INTR_FROM_CPU_0_REG, 0);
-#elif defined(CONFIG_SOC_ESP32C5_HPCORE) || defined(CONFIG_SOC_ESP32C6_HPCORE)
+#if defined(CONFIG_SOC_ESP32C5_HPCORE) || defined(CONFIG_SOC_ESP32C6_HPCORE)
 		SET_PERI_REG_MASK(PMU_HP_INT_CLR_REG, PMU_SW_INT_CLR);
 #endif
 	} else {
-#if defined(CONFIG_SOC_SERIES_ESP32)
-		DPORT_WRITE_PERI_REG(DPORT_CPU_INTR_FROM_CPU_1_REG, 0);
-#elif defined(CONFIG_SOC_SERIES_ESP32S3)
-		WRITE_PERI_REG(SYSTEM_CPU_INTR_FROM_CPU_1_REG, 0);
-#elif defined(CONFIG_SOC_ESP32C5_LPCORE) || defined(CONFIG_SOC_ESP32C6_LPCORE)
+#if defined(CONFIG_SOC_ESP32C5_LPCORE) || defined(CONFIG_SOC_ESP32C6_LPCORE)
 		ulp_lp_core_sw_intr_clear();
 #endif
 	}
+#endif
 
 	/* first of all take the ownership of the shared memory */
 	while (!atomic_cas(&dev_data->control->lock, ESP32_MBOX_LOCK_FREE_VAL,
@@ -127,6 +221,11 @@ static int esp32_mbox_send(const struct device *dev, mbox_channel_id_t channel,
 			   const struct mbox_msg *msg)
 {
 	struct esp32_mbox_data *dev_data = (struct esp32_mbox_data *)dev->data;
+#if ESP32_MBOX_HAS_SELECTABLE_FROM_CPU_INTR
+	const struct esp32_mbox_config *cfg = (const struct esp32_mbox_config *)dev->config;
+	const int remote_irq_source = (dev_data->this_core_id == 0) ? cfg->irq_source_app_cpu :
+								 cfg->irq_source_pro_cpu;
+#endif
 	uint32_t mtu = dev_data->shm_size;
 
 	if (channel > 0xFFFF) {
@@ -138,6 +237,13 @@ static int esp32_mbox_send(const struct device *dev, mbox_channel_id_t channel,
 		LOG_ERR("Message size %d exceeds shared memory region %d", msg->size, mtu);
 		return -EMSGSIZE;
 	}
+
+#if ESP32_MBOX_HAS_SELECTABLE_FROM_CPU_INTR
+	if (!esp32_mbox_validate_irq_source(remote_irq_source)) {
+		LOG_ERR("Unsupported ESP32 mailbox interrupt source %d", remote_irq_source);
+		return -ENOTSUP;
+	}
+#endif
 
 	uint32_t key = irq_lock();
 
@@ -162,19 +268,15 @@ static int esp32_mbox_send(const struct device *dev, mbox_channel_id_t channel,
 	/* Generate interrupt in the remote core */
 	if (dev_data->this_core_id == 0) {
 		LOG_DBG("Generating interrupt on remote CPU 1 from CPU 0");
-#if defined(CONFIG_SOC_SERIES_ESP32)
-		DPORT_WRITE_PERI_REG(DPORT_CPU_INTR_FROM_CPU_1_REG, DPORT_CPU_INTR_FROM_CPU_1);
-#elif defined(CONFIG_SOC_SERIES_ESP32S3)
-		WRITE_PERI_REG(SYSTEM_CPU_INTR_FROM_CPU_1_REG, SYSTEM_CPU_INTR_FROM_CPU_1);
+#if ESP32_MBOX_HAS_SELECTABLE_FROM_CPU_INTR
+		esp32_mbox_trigger_irq_source(remote_irq_source);
 #elif defined(CONFIG_SOC_ESP32C5_HPCORE) || defined(CONFIG_SOC_ESP32C6_HPCORE)
 		ulp_lp_core_sw_intr_trigger();
 #endif
 	} else {
 		LOG_DBG("Generating interrupt on remote CPU 0 from CPU 1");
-#if defined(CONFIG_SOC_SERIES_ESP32)
-		DPORT_WRITE_PERI_REG(DPORT_CPU_INTR_FROM_CPU_0_REG, DPORT_CPU_INTR_FROM_CPU_0);
-#elif defined(CONFIG_SOC_SERIES_ESP32S3)
-		WRITE_PERI_REG(SYSTEM_CPU_INTR_FROM_CPU_0_REG, SYSTEM_CPU_INTR_FROM_CPU_0);
+#if ESP32_MBOX_HAS_SELECTABLE_FROM_CPU_INTR
+		esp32_mbox_trigger_irq_source(remote_irq_source);
 #elif defined(CONFIG_SOC_ESP32C5_LPCORE) || defined(CONFIG_SOC_ESP32C6_LPCORE)
 		ulp_lp_core_wakeup_main_processor();
 #endif
@@ -248,6 +350,15 @@ static int esp32_mbox_init(const struct device *dev)
 	data->this_core_id = esp_core_id();
 #endif
 	data->other_core_id = (data->this_core_id == 0) ? 1 : 0;
+
+#if ESP32_MBOX_HAS_SELECTABLE_FROM_CPU_INTR
+	if (!esp32_mbox_validate_irq_source(cfg->irq_source_pro_cpu) ||
+	    !esp32_mbox_validate_irq_source(cfg->irq_source_app_cpu)) {
+		LOG_ERR("unsupported mailbox interrupt sources pro_cpu=%d app_cpu=%d",
+			cfg->irq_source_pro_cpu, cfg->irq_source_app_cpu);
+		return -ENOTSUP;
+	}
+#endif
 
 	/* pro_cpu is responsible to initialize the lock of shared memory */
 	if (data->this_core_id == 0) {
