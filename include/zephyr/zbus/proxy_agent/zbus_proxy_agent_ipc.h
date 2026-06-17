@@ -53,6 +53,10 @@ struct zbus_proxy_agent_ipc_data {
 	const struct zbus_proxy_agent *recv_cb_config_ptr;
 	/** 1 once backend init completes successfully, otherwise 0 */
 	uint8_t initialized;
+#if defined(CONFIG_UMWELT_ZBUS_PROXY_IPC_RCA_DIAG)
+	/** 1 while the IPC endpoint is bound, otherwise 0 */
+	uint8_t bound;
+#endif
 };
 
 /**
