@@ -4,11 +4,46 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <zephyr/kernel.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/printk.h>
+#include <zephyr/sys/util.h>
 #include <zephyr/zbus/zbus.h>
 #include <zephyr/zbus/proxy_agent/zbus_proxy_agent.h>
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(zbus_proxy_agent, CONFIG_ZBUS_PROXY_AGENT_LOG_LEVEL);
+
+#if IS_ENABLED(CONFIG_UMWELT_ZBUS_PROXY_IPC_RCA_DIAG) && IS_ENABLED(CONFIG_UMWELT_ZBUS_PROXY_IPC_RCA_ROLE_APPCPU)
+#define ZBUS_PROXY_AGENT_POSTRX_RCA_FIRST_N 16
+
+static atomic_t zbus_proxy_agent_postrx_decode_count;
+static atomic_t zbus_proxy_agent_postrx_shadow_pub_begin_count;
+static atomic_t zbus_proxy_agent_postrx_shadow_pub_done_count;
+
+static bool zbus_proxy_agent_postrx_first_n(atomic_t *counter)
+{
+	return (atomic_inc(counter) + 1) <= ZBUS_PROXY_AGENT_POSTRX_RCA_FIRST_N;
+}
+
+static void zbus_proxy_agent_postrx_marker(const char *stage,
+					   const struct zbus_proxy_agent *agent,
+					   const struct zbus_channel *chan, int ret,
+					   size_t payload_len, atomic_t *counter)
+{
+	if (!zbus_proxy_agent_postrx_first_n(counter)) {
+		return;
+	}
+
+	printk("APPCPU_POSTRX_%s agent=%s channel=%s ret=%d payload_len=%u uptime_ms=%u\n",
+	       stage, agent != NULL ? agent->name : "unknown",
+	       chan != NULL ? _ZBUS_CHAN_NAME(chan) : "unknown", ret,
+	       (unsigned int)payload_len, k_uptime_get_32());
+}
+#else
+#define zbus_proxy_agent_postrx_marker(stage, agent, chan, ret, payload_len, counter) \
+	do {                                                                        \
+	} while (false)
+#endif
 
 void zbus_proxy_agent_log_shadow_pub_denied(const struct zbus_proxy_agent *agent)
 {
@@ -46,7 +81,13 @@ static void proxy_agent_thread_fn(void *p1, void *p2, void *p3)
 		 * thread context, ensuring only the proxy agent can publish to this shadow
 		 * channel.
 		 */
+		zbus_proxy_agent_postrx_marker("SHADOW_PUB_BEGIN", agent, msg.chan, 0,
+					       msg.chan != NULL ? msg.chan->message_size : 0U,
+					       &zbus_proxy_agent_postrx_shadow_pub_begin_count);
 		ret = zbus_chan_pub(msg.chan, msg.message, K_NO_WAIT);
+		zbus_proxy_agent_postrx_marker("SHADOW_PUB_DONE", agent, msg.chan, ret,
+					       msg.chan != NULL ? msg.chan->message_size : 0U,
+					       &zbus_proxy_agent_postrx_shadow_pub_done_count);
 		if (ret < 0) {
 			LOG_ERR("Failed to publish message on channel '%s': %d",
 				_ZBUS_CHAN_NAME(msg.chan), ret);
@@ -141,6 +182,8 @@ static int zbus_proxy_agent_receive_cb(const struct zbus_proxy_agent *agent,
 		LOG_WRN("Receive queue full for proxy agent %s, dropping message", agent->name);
 		return ret;
 	}
+	zbus_proxy_agent_postrx_marker("DECODE_DONE", agent, chan, ret, msg->message_size,
+				       &zbus_proxy_agent_postrx_decode_count);
 
 	return 0;
 }

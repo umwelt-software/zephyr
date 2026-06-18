@@ -26,6 +26,11 @@ static atomic_t zbus_proxy_ipc_rca_recv_begin_count;
 static atomic_t zbus_proxy_ipc_rca_recv_done_count;
 static uint32_t zbus_proxy_ipc_rca_last_counter_ms;
 
+#if IS_ENABLED(CONFIG_UMWELT_ZBUS_PROXY_IPC_RCA_ROLE_APPCPU)
+static atomic_t zbus_proxy_ipc_rca_postrx_recv_enter_count;
+static atomic_t zbus_proxy_ipc_rca_postrx_recv_return_count;
+#endif
+
 static const char *zbus_proxy_ipc_rca_role(void)
 {
 #if IS_ENABLED(CONFIG_UMWELT_ZBUS_PROXY_IPC_RCA_ROLE_PROCPU)
@@ -55,6 +60,24 @@ static bool zbus_proxy_ipc_rca_first_n(atomic_t *counter)
 {
 	return (atomic_inc(counter) + 1) <= ZBUS_PROXY_IPC_RCA_FIRST_N;
 }
+
+#if IS_ENABLED(CONFIG_UMWELT_ZBUS_PROXY_IPC_RCA_ROLE_APPCPU)
+static void zbus_proxy_ipc_rca_postrx_recv_marker(const char *stage,
+						  struct zbus_proxy_agent_ipc_data *ipc_data,
+						  const struct zbus_proxy_msg *msg, int ret,
+						  atomic_t *counter)
+{
+	if (!zbus_proxy_ipc_rca_first_n(counter)) {
+		return;
+	}
+
+	printk("APPCPU_POSTRX_%s endpoint=%s ret=%d channel=%s payload_len=%u bound_flag=%u uptime_ms=%u\n",
+	       stage, ipc_data != NULL ? ipc_data->ept_cfg.name : "unknown", ret,
+	       msg != NULL ? msg->channel_name : "unknown",
+	       msg != NULL ? (unsigned int)msg->message_size : 0U,
+	       zbus_proxy_ipc_rca_bound_flag(ipc_data), k_uptime_get_32());
+}
+#endif
 
 static void zbus_proxy_ipc_rca_maybe_print_counters(struct zbus_proxy_agent_ipc_data *ipc_data,
 						    const char *reason, int ret, size_t len)
@@ -150,6 +173,10 @@ static void zbus_proxy_agent_ipc_recv_callback(const void *data, size_t len, voi
 		       zbus_proxy_ipc_rca_role(), ipc_data->ept_cfg.name, (unsigned int)len, msg->channel_name,
 		       (unsigned int)msg->message_size, zbus_proxy_ipc_rca_bound_flag(ipc_data), k_uptime_get_32());
 	}
+#if IS_ENABLED(CONFIG_UMWELT_ZBUS_PROXY_IPC_RCA_ROLE_APPCPU)
+	zbus_proxy_ipc_rca_postrx_recv_marker("RECV_ENTER", ipc_data, msg, 0,
+					      &zbus_proxy_ipc_rca_postrx_recv_enter_count);
+#endif
 #endif
 
 	if (ipc_data->recv_cb) {
@@ -161,6 +188,10 @@ static void zbus_proxy_agent_ipc_recv_callback(const void *data, size_t len, voi
 			       zbus_proxy_ipc_rca_role(), ipc_data->ept_cfg.name, ret, msg->channel_name,
 			       (unsigned int)msg->message_size, zbus_proxy_ipc_rca_bound_flag(ipc_data), k_uptime_get_32());
 		}
+#if IS_ENABLED(CONFIG_UMWELT_ZBUS_PROXY_IPC_RCA_ROLE_APPCPU)
+		zbus_proxy_ipc_rca_postrx_recv_marker("RECV_RETURN", ipc_data, msg, ret,
+						      &zbus_proxy_ipc_rca_postrx_recv_return_count);
+#endif
 		zbus_proxy_ipc_rca_maybe_print_counters(ipc_data, "recv", ret, len);
 #endif
 		if (ret < 0) {
@@ -175,6 +206,10 @@ static void zbus_proxy_agent_ipc_recv_callback(const void *data, size_t len, voi
 			       zbus_proxy_ipc_rca_role(), ipc_data->ept_cfg.name, -ENOSYS, msg->channel_name,
 			       (unsigned int)msg->message_size, zbus_proxy_ipc_rca_bound_flag(ipc_data), k_uptime_get_32());
 		}
+#if IS_ENABLED(CONFIG_UMWELT_ZBUS_PROXY_IPC_RCA_ROLE_APPCPU)
+		zbus_proxy_ipc_rca_postrx_recv_marker("RECV_RETURN", ipc_data, msg, -ENOSYS,
+						      &zbus_proxy_ipc_rca_postrx_recv_return_count);
+#endif
 #endif
 	}
 }
