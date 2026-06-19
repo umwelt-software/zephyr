@@ -10,8 +10,10 @@
 #include <zephyr/zbus/zbus.h>
 #include <zephyr/zbus/proxy_agent/zbus_proxy_agent.h>
 
+#include <string.h>
+
 #include <zephyr/logging/log.h>
-LOG_MODULE_REGISTER(zbus_proxy_agent, CONFIG_ZBUS_PROXY_AGENT_LOG_LEVEL);
+LOG_MODULE_REGISTER(zpa, CONFIG_ZBUS_PROXY_AGENT_LOG_LEVEL);
 
 #if IS_ENABLED(CONFIG_UMWELT_ZBUS_PROXY_IPC_RCA_DIAG) && IS_ENABLED(CONFIG_UMWELT_ZBUS_PROXY_IPC_RCA_ROLE_APPCPU)
 #define ZBUS_PROXY_AGENT_POSTRX_RCA_FIRST_N 16
@@ -19,6 +21,31 @@ LOG_MODULE_REGISTER(zbus_proxy_agent, CONFIG_ZBUS_PROXY_AGENT_LOG_LEVEL);
 static atomic_t zbus_proxy_agent_postrx_decode_count;
 static atomic_t zbus_proxy_agent_postrx_shadow_pub_begin_count;
 static atomic_t zbus_proxy_agent_postrx_shadow_pub_done_count;
+
+static const char *zpa_chan_code(const struct zbus_channel *chan)
+{
+	const char *name = chan != NULL ? _ZBUS_CHAN_NAME(chan) : NULL;
+
+	if (name == NULL) {
+		return "?";
+	}
+	if (strcmp(name, "body_diag_req_chan") == 0) {
+		return "dq";
+	}
+	if (strcmp(name, "body_diag_rsp_chan") == 0) {
+		return "dr";
+	}
+	if (strcmp(name, "buttons_chan") == 0) {
+		return "btn";
+	}
+	if (strcmp(name, "battery_level_chan") == 0) {
+		return "bl";
+	}
+	if (strcmp(name, "battery_status_chan") == 0) {
+		return "bs";
+	}
+	return "?";
+}
 
 static bool zbus_proxy_agent_postrx_first_n(atomic_t *counter)
 {
@@ -30,14 +57,13 @@ static void zbus_proxy_agent_postrx_marker(const char *stage,
 					   const struct zbus_channel *chan, int ret,
 					   size_t payload_len, atomic_t *counter)
 {
+	ARG_UNUSED(agent);
+
 	if (!zbus_proxy_agent_postrx_first_n(counter)) {
 		return;
 	}
 
-	printk("APPCPU_POSTRX_%s agent=%s channel=%s ret=%d payload_len=%u uptime_ms=%u\n",
-	       stage, agent != NULL ? agent->name : "unknown",
-	       chan != NULL ? _ZBUS_CHAN_NAME(chan) : "unknown", ret,
-	       (unsigned int)payload_len, k_uptime_get_32());
+	printk("PRX s=%s c=%s r=%d p=%u\n", stage, zpa_chan_code(chan), ret, (unsigned int)payload_len);
 }
 #else
 #define zbus_proxy_agent_postrx_marker(stage, agent, chan, ret, payload_len, counter) \
@@ -61,7 +87,7 @@ static bool is_shadow_channel_for_proxy(const struct zbus_channel *chan,
 	return false;
 }
 
-static void proxy_agent_thread_fn(void *p1, void *p2, void *p3)
+static void zpa_th(void *p1, void *p2, void *p3)
 {
 	const struct zbus_proxy_agent *agent = p1;
 	struct zbus_proxy_agent_rx_msg msg;
@@ -81,11 +107,11 @@ static void proxy_agent_thread_fn(void *p1, void *p2, void *p3)
 		 * thread context, ensuring only the proxy agent can publish to this shadow
 		 * channel.
 		 */
-		zbus_proxy_agent_postrx_marker("SHADOW_PUB_BEGIN", agent, msg.chan, 0,
+		zbus_proxy_agent_postrx_marker("pb", agent, msg.chan, 0,
 					       msg.chan != NULL ? msg.chan->message_size : 0U,
 					       &zbus_proxy_agent_postrx_shadow_pub_begin_count);
 		ret = zbus_chan_pub(msg.chan, msg.message, K_NO_WAIT);
-		zbus_proxy_agent_postrx_marker("SHADOW_PUB_DONE", agent, msg.chan, ret,
+		zbus_proxy_agent_postrx_marker("pd", agent, msg.chan, ret,
 					       msg.chan != NULL ? msg.chan->message_size : 0U,
 					       &zbus_proxy_agent_postrx_shadow_pub_done_count);
 		if (ret < 0) {
@@ -95,8 +121,7 @@ static void proxy_agent_thread_fn(void *p1, void *p2, void *p3)
 	}
 }
 
-void zbus_proxy_agent_listener_cb(const struct zbus_channel *chan,
-				  const struct zbus_proxy_agent *agent)
+void zpa_rx_cb(const struct zbus_channel *chan, const struct zbus_proxy_agent *agent)
 {
 	int ret;
 	const void *msg;
@@ -110,7 +135,7 @@ void zbus_proxy_agent_listener_cb(const struct zbus_channel *chan,
 		return;
 	}
 
-	LOG_DBG("Received message on channel '%s' for proxy agent '%s'", chan->name, agent->name);
+	LOG_DBG("rx");
 
 	msg = zbus_chan_const_msg(chan);
 	chan_name = _ZBUS_CHAN_NAME(chan);
@@ -134,8 +159,7 @@ void zbus_proxy_agent_listener_cb(const struct zbus_channel *chan,
 	}
 }
 
-static int zbus_proxy_agent_receive_cb(const struct zbus_proxy_agent *agent,
-				       const struct zbus_proxy_msg *msg)
+static int zpa_recv_cb(const struct zbus_proxy_agent *agent, const struct zbus_proxy_msg *msg)
 {
 	int ret;
 	const struct zbus_channel *chan;
@@ -182,7 +206,7 @@ static int zbus_proxy_agent_receive_cb(const struct zbus_proxy_agent *agent,
 		LOG_WRN("Receive queue full for proxy agent %s, dropping message", agent->name);
 		return ret;
 	}
-	zbus_proxy_agent_postrx_marker("DECODE_DONE", agent, chan, ret, msg->message_size,
+	zbus_proxy_agent_postrx_marker("dd", agent, chan, ret, msg->message_size,
 				       &zbus_proxy_agent_postrx_decode_count);
 
 	return 0;
@@ -201,11 +225,11 @@ int zbus_init_proxy_agent(const struct zbus_proxy_agent *agent)
 
 	*agent->thread_id = k_thread_create(
 		agent->thread, agent->stack, CONFIG_ZBUS_PROXY_AGENT_WORK_QUEUE_STACK_SIZE,
-		proxy_agent_thread_fn, (void *)agent, NULL, NULL,
+		zpa_th, (void *)agent, NULL, NULL,
 		CONFIG_ZBUS_PROXY_AGENT_WORK_QUEUE_PRIORITY, 0, K_NO_WAIT);
 	k_thread_name_set(*agent->thread_id, agent->name);
 
-	ret = agent->backend_api->backend_set_recv_cb(agent, zbus_proxy_agent_receive_cb);
+	ret = agent->backend_api->backend_set_recv_cb(agent, zpa_recv_cb);
 	if (ret < 0) {
 		LOG_ERR("Failed to set receive callback for proxy agent %s: %d", agent->name, ret);
 		k_thread_abort(*agent->thread_id);
@@ -221,7 +245,7 @@ int zbus_init_proxy_agent(const struct zbus_proxy_agent *agent)
 		return ret;
 	}
 
-	LOG_DBG("Proxy agent %s initialized successfully", agent->name);
+	LOG_DBG("r");
 
 	return 0;
 }

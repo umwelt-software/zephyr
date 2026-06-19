@@ -130,8 +130,7 @@ struct zbus_proxy_agent_backend_api {
  * @param agent Proxy agent configuration
  * @param chan Channel that triggered the callback
  */
-void zbus_proxy_agent_listener_cb(const struct zbus_channel *chan,
-				  const struct zbus_proxy_agent *agent);
+void zpa_rx_cb(const struct zbus_channel *chan, const struct zbus_proxy_agent *agent);
 
 /**
  * @brief Internal proxy agent receive callback.
@@ -176,7 +175,7 @@ int zbus_init_proxy_agent(const struct zbus_proxy_agent *agent);
 	};                                                                                         \
 	static void _name##_zbus_listener_cb(const struct zbus_channel *chan)                      \
 	{                                                                                          \
-		zbus_proxy_agent_listener_cb(chan, &_name);                                        \
+		zpa_rx_cb(chan, &_name);                                                          \
 	}                                                                                          \
 	ZBUS_LISTENER_DEFINE(_name##_listener, _name##_zbus_listener_cb);                          \
 	_ZBUS_PROXY_AGENT_GENERATE_SHADOW_VALIDATOR(_name);                                        \
