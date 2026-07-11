@@ -32,6 +32,9 @@
 #include <stdint.h>
 #include <zephyr/drivers/flash.h>
 #include <soc.h>
+#ifdef CONFIG_SOC_ESP32S3_PROCPU
+#include <esp_cpu.h>
+#endif
 #ifdef CONFIG_ESP_FLASH_ASYNC_IPM
 #include <zephyr/drivers/ipm.h>
 #endif
@@ -657,7 +660,19 @@ static IRAM_ATTR void flash_remote_worker(struct k_work *work)
 	if (data->remote_req.op) {
 		/* TODO: without waiting here the subsequent IPM operations would fail */
 		k_sleep(K_USEC(1));
+#ifdef CONFIG_SOC_ESP32S3_PROCPU
+		/*
+		 * ESP32-S3 AMP images are each built as single-core firmware, so the
+		 * regular flash guard only suspends the shared external cache from the
+		 * host image. Keep the remote APPCPU from executing XIP code while the
+		 * host handles its Flash IPM request.
+		 */
+		esp_cpu_stall(1);
+#endif
 		flash_process_request(data->dev, &data->remote_req);
+#ifdef CONFIG_SOC_ESP32S3_PROCPU
+		esp_cpu_unstall(1);
+#endif
 		data->remote_req.op = FLASH_OP_NONE;
 		/* host cpu -> remote cpu response */
 		ipm_send(data->ipm, -1, CMD_RESPONSE, &data->remote_req, sizeof(struct flash_req));
