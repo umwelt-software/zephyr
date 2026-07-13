@@ -9,6 +9,7 @@
 #include <esp_psram.h>
 #include <esp_private/esp_psram_extram.h>
 #include <hal/cache_hal.h>
+#include <hal/mmu_hal.h>
 #include <zephyr/multi_heap/shared_multi_heap.h>
 
 extern int _instruction_reserved_start;
@@ -18,6 +19,8 @@ extern int _rodata_reserved_end;
 
 extern int _ext_ram_bss_start;
 extern int _ext_ram_bss_end;
+extern int _ext_ram_start;
+extern int _ext_ram_end;
 extern int _ext_ram_heap_start;
 extern int _ext_ram_heap_end;
 
@@ -29,6 +32,49 @@ int esp_psram_smh_init(void)
 {
 	shared_multi_heap_pool_init();
 	return shared_multi_heap_add(&smh_psram, NULL);
+}
+
+static bool esp_psram_remap_linker_region(void)
+{
+#if CONFIG_ESP_SPIRAM_LINKER_REGION_PHYS_OFFSET > 0
+	const uintptr_t vaddr = (uintptr_t)&_ext_ram_start;
+	const size_t linker_size = (uintptr_t)&_ext_ram_end - vaddr;
+	const size_t mapped_size = ROUND_UP(linker_size, CONFIG_MMU_PAGE_SIZE);
+	const uint32_t paddr = CONFIG_ESP_SPIRAM_LINKER_REGION_PHYS_OFFSET;
+	uint32_t actual_mapped_size = 0;
+
+	if (!IS_ALIGNED(vaddr, CONFIG_MMU_PAGE_SIZE) ||
+	    !IS_ALIGNED(paddr, CONFIG_MMU_PAGE_SIZE)) {
+		ets_printf("SPIRAM linker region/physical offset is not MMU-page aligned.\n");
+		return false;
+	}
+
+	if ((uint64_t)paddr + mapped_size > esp_psram_get_size()) {
+		ets_printf("SPIRAM linker region does not fit at physical offset 0x%x.\n", paddr);
+		return false;
+	}
+
+	/*
+	 * esp_psram_init() maps the data window from physical page zero. AMP
+	 * images initialize independent allocators, so a system-provided offset
+	 * must replace those entries before external BSS or the heap is touched.
+	 */
+	cache_hal_invalidate_addr(vaddr, mapped_size);
+	mmu_hal_map_region(0, MMU_TARGET_PSRAM0, vaddr, paddr, mapped_size,
+			   &actual_mapped_size);
+	cache_hal_invalidate_addr(vaddr, mapped_size);
+
+	if (actual_mapped_size != mapped_size) {
+		ets_printf("SPIRAM linker region remap size mismatch.\n");
+		return false;
+	}
+
+	ets_printf("SPIRAM linker region: vaddr 0x%x..0x%x -> paddr 0x%x..0x%x\n",
+		   (uint32_t)vaddr, (uint32_t)(vaddr + linker_size), paddr,
+		   paddr + (uint32_t)linker_size);
+#endif
+
+	return true;
 }
 
 void esp_init_psram(void)
@@ -66,6 +112,10 @@ void esp_init_psram(void)
 
 	if (esp_psram_get_size() < CONFIG_ESP_SPIRAM_SIZE) {
 		ets_printf("External RAM size is less than configured.\n");
+	}
+
+	if (!esp_psram_remap_linker_region()) {
+		return;
 	}
 
 	esp_psram_get_mapped_region(&mapped_vaddr, &mapped_size);

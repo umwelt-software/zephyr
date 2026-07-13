@@ -1153,4 +1153,11 @@ ASSERT(((_end - ORIGIN(dram0_0_seg)) <= LENGTH(dram0_0_seg)),
 #if defined(CONFIG_ESP_SPIRAM)
 ASSERT(((_ext_ram_end - _ext_ram_start) <= CONFIG_ESP_SPIRAM_SIZE),
           "External SPIRAM overflowed.")
+#ifdef CONFIG_ESP_SPIRAM_LINKER_REGION_PHYS_OFFSET
+ASSERT(((CONFIG_ESP_SPIRAM_LINKER_REGION_PHYS_OFFSET % CONFIG_MMU_PAGE_SIZE) == 0),
+          "External SPIRAM physical offset is not MMU-page aligned.")
+ASSERT((((_ext_ram_end - _ext_ram_start) + CONFIG_ESP_SPIRAM_LINKER_REGION_PHYS_OFFSET) <=
+          CONFIG_ESP_SPIRAM_SIZE),
+          "External SPIRAM linker region exceeds the physical partition.")
+#endif
 #endif

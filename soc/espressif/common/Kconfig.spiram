@@ -77,6 +77,22 @@ config ESP_SPIRAM_SIZE
 	  NOTE: In ESP32, if SPIRAM size is greater than 4MB,
 	  only lower 4MB can be allocated using k_malloc().
 
+config ESP_SPIRAM_LINKER_REGION_PHYS_OFFSET
+	int "Physical offset of the linker-owned SPIRAM region"
+	default 0
+	depends on SOC_SERIES_ESP32S3
+	depends on !SPIRAM_FETCH_INSTRUCTIONS && !SPIRAM_RODATA
+	help
+	  Remap the linker-owned external-RAM data and shared-multi-heap window
+	  to this byte offset in physical SPIRAM. The value must be aligned to
+	  CONFIG_MMU_PAGE_SIZE, and the complete linker-owned region must fit
+	  between this offset and ESP_SPIRAM_SIZE.
+
+	  Keep the default zero for a normal single-image system. A non-zero
+	  offset is intended for AMP systems whose independent images otherwise
+	  map linker-owned external-RAM regions onto the same physical pages.
+	  Partition ownership and non-overlap remain a system-level contract.
+
 choice SPIRAM_SPEED
 	prompt "Set RAM clock speed"
 	default SPIRAM_SPEED_200M if SOC_SERIES_ESP32P4
