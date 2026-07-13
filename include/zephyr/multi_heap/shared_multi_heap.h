@@ -58,6 +58,12 @@ extern "C" {
  *    take care of selecting the correct heap (thus memory region) to carve
  *    memory from, based on the opaque parameter and the runtime state of the
  *    heaps (available memory, heap state, etc...)
+ *
+ * Public operations are serialized and may be called from multiple threads
+ * or SMP CPUs within one Zephyr image. This lock does not coordinate
+ * independent AMP images, which must use disjoint regions or an inter-image
+ * lock. Heap listener callbacks execute while the shared multi-heap lock is
+ * held and must not call back into this API.
  */
 
 /**

@@ -4,14 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <zephyr/kernel.h>
-#include <zephyr/device.h>
+#include <errno.h>
+
+#include <zephyr/spinlock.h>
 #include <zephyr/sys/sys_heap.h>
 #include <zephyr/sys/multi_heap.h>
 
 #include <zephyr/multi_heap/shared_multi_heap.h>
 
 static struct sys_multi_heap shared_multi_heap;
+static struct k_spinlock shared_multi_heap_lock;
+static bool shared_multi_heap_initialized;
 
 static struct {
 	struct sys_heap heap_pool[MAX_MULTI_HEAPS];
@@ -24,6 +27,7 @@ static void *smh_choice(struct sys_multi_heap *mheap, void *cfg, size_t align, s
 	enum shared_multi_heap_attr attr;
 	void *block;
 
+	(void)mheap;
 	attr = (enum shared_multi_heap_attr)(long) cfg;
 
 	if (attr >= MAX_SHARED_MULTI_HEAP_ATTR || size == 0) {
@@ -54,6 +58,8 @@ int shared_multi_heap_add(struct shared_multi_heap_region *region, void *user_da
 	enum shared_multi_heap_attr attr;
 	struct sys_heap *h;
 	unsigned int slot;
+	k_spinlock_key_t key;
+	int ret = 0;
 
 	attr = region->attr;
 
@@ -61,9 +67,12 @@ int shared_multi_heap_add(struct shared_multi_heap_region *region, void *user_da
 		return -EINVAL;
 	}
 
+	key = k_spin_lock(&shared_multi_heap_lock);
+
 	/* No more heaps available */
 	if (smh_data[attr].heap_cnt >= MAX_MULTI_HEAPS) {
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto out;
 	}
 
 	slot = smh_data[attr].heap_cnt;
@@ -74,55 +83,86 @@ int shared_multi_heap_add(struct shared_multi_heap_region *region, void *user_da
 
 	smh_data[attr].heap_cnt++;
 
-	return 0;
+out:
+	k_spin_unlock(&shared_multi_heap_lock, key);
+	return ret;
 }
 
 void shared_multi_heap_free(void *block)
 {
+	k_spinlock_key_t key = k_spin_lock(&shared_multi_heap_lock);
+
 	sys_multi_heap_free(&shared_multi_heap, block);
+	k_spin_unlock(&shared_multi_heap_lock, key);
 }
 
 void *shared_multi_heap_alloc(enum shared_multi_heap_attr attr, size_t bytes)
 {
+	k_spinlock_key_t key;
+	void *block;
+
 	if (attr >= MAX_SHARED_MULTI_HEAP_ATTR) {
 		return NULL;
 	}
 
-	return sys_multi_heap_alloc(&shared_multi_heap, (void *)(long) attr, bytes);
+	key = k_spin_lock(&shared_multi_heap_lock);
+	block = sys_multi_heap_alloc(&shared_multi_heap, (void *)(long) attr, bytes);
+
+	k_spin_unlock(&shared_multi_heap_lock, key);
+	return block;
 }
 
 void *shared_multi_heap_realloc(enum shared_multi_heap_attr attr, void *ptr, size_t bytes)
 {
+	k_spinlock_key_t key;
+	void *block;
+
 	if (attr >= MAX_SHARED_MULTI_HEAP_ATTR) {
 		return NULL;
 	}
 
-	return sys_multi_heap_aligned_realloc(&shared_multi_heap, (void *)(long) attr,
-					      ptr, 0, bytes);
+	key = k_spin_lock(&shared_multi_heap_lock);
+	block = sys_multi_heap_aligned_realloc(&shared_multi_heap, (void *)(long) attr,
+					       ptr, 0, bytes);
+
+	k_spin_unlock(&shared_multi_heap_lock, key);
+	return block;
 }
 
 void *shared_multi_heap_aligned_alloc(enum shared_multi_heap_attr attr,
 				      size_t align, size_t bytes)
 {
+	k_spinlock_key_t key;
+	void *block;
+
 	if (attr >= MAX_SHARED_MULTI_HEAP_ATTR) {
 		return NULL;
 	}
 
-	return sys_multi_heap_aligned_alloc(&shared_multi_heap, (void *)(long) attr,
-					    align, bytes);
+	key = k_spin_lock(&shared_multi_heap_lock);
+	block = sys_multi_heap_aligned_alloc(&shared_multi_heap, (void *)(long) attr,
+					     align, bytes);
+
+	k_spin_unlock(&shared_multi_heap_lock, key);
+	return block;
 }
 
 int shared_multi_heap_pool_init(void)
 {
-	static atomic_t state;
+	k_spinlock_key_t key;
+	int ret = 0;
 
-	if (!atomic_cas(&state, 0, 1)) {
-		return -EALREADY;
+	key = k_spin_lock(&shared_multi_heap_lock);
+
+	if (shared_multi_heap_initialized) {
+		ret = -EALREADY;
+		goto out;
 	}
 
 	sys_multi_heap_init(&shared_multi_heap, smh_choice);
+	shared_multi_heap_initialized = true;
 
-	atomic_set(&state, 1);
-
-	return 0;
+out:
+	k_spin_unlock(&shared_multi_heap_lock, key);
+	return ret;
 }
