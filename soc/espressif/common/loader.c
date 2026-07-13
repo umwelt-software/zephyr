@@ -228,6 +228,15 @@ void map_rom_segments(int core, struct rom_segments *map)
 	 * L1 is internal and does not need to be disabled.
 	 */
 	cache_hal_disable(CACHE_LL_LEVEL_EXT_MEM, CACHE_TYPE_ALL);
+#elif defined(CONFIG_SOC_SERIES_ESP32S3)
+	/* ESP32-S3 uses a shared MMU table and cache_hal_disable() suspends the
+	 * L1 caches globally. APPCPU is loaded POST_KERNEL, after PROCPU has
+	 * initialized flash and PSRAM, so the core 1 mapping must not disturb
+	 * that live cache state.
+	 */
+	if (core == 0) {
+		cache_hal_disable(1, CACHE_TYPE_ALL);
+	}
 #else
 	cache_hal_disable(1, CACHE_TYPE_ALL);
 #endif /* CONFIG_SOC_SERIES_ESP32 */
@@ -305,6 +314,11 @@ void map_rom_segments(int core, struct rom_segments *map)
 	cache_ll_invalidate_addr(CACHE_LL_LEVEL_ALL, CACHE_TYPE_ALL, CACHE_LL_ID_ALL,
 				 app_irom_vaddr_align, map->irom_size);
 	cache_hal_enable(CACHE_LL_LEVEL_EXT_MEM, CACHE_TYPE_ALL);
+#elif defined(CONFIG_SOC_SERIES_ESP32S3)
+	/* See the shared ESP32-S3 cache/MMU note above. */
+	if (core == 0) {
+		cache_hal_enable(1, CACHE_TYPE_ALL);
+	}
 #else
 	cache_hal_enable(1, CACHE_TYPE_ALL);
 #endif /* CONFIG_SOC_SERIES_ESP32 */
@@ -316,8 +330,19 @@ void map_rom_segments(int core, struct rom_segments *map)
 		((map->irom_size + CONFIG_MMU_PAGE_SIZE - 1) / CONFIG_MMU_PAGE_SIZE) *
 		sizeof(uint32_t);
 
-	/* Split the cache usage by the segment sizes */
-	Cache_Set_IDROM_MMU_Size(cache_mmu_irom_size, CACHE_DROM_MMU_MAX_END - cache_mmu_irom_size);
+	/* The split is global on ESP32-S3 and was established for core 0. */
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+	if (core == 0) {
+		uint32_t cache_mmu_drom_size =
+			CACHE_DROM_MMU_MAX_END - cache_mmu_irom_size;
+
+		Cache_Set_IDROM_MMU_Size(cache_mmu_irom_size, cache_mmu_drom_size);
+	}
+#else
+	uint32_t cache_mmu_drom_size = CACHE_DROM_MMU_MAX_END - cache_mmu_irom_size;
+
+	Cache_Set_IDROM_MMU_Size(cache_mmu_irom_size, cache_mmu_drom_size);
+#endif
 #endif
 }
 #endif /* !CONFIG_MCUBOOT */
