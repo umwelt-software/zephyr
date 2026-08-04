@@ -93,11 +93,16 @@
 
 LOG_MODULE_REGISTER(uart_esp32, CONFIG_UART_LOG_LEVEL);
 
-/** Mask of all error-class UART interrupts. */
-#define UART_ESP32_ERR_INTR_MASK                                               \
-	(UART_INTR_PARITY_ERR | UART_INTR_FRAM_ERR | UART_INTR_BRK_DET |     \
-	 UART_INTR_RXFIFO_OVF | UART_INTR_RS485_PARITY_ERR |                  \
-	 UART_INTR_RS485_FRM_ERR | UART_INTR_RS485_CLASH)
+/** Error-class interrupts shared by normal UART and RS485 modes. */
+#define UART_ESP32_STD_ERR_INTR_MASK \
+	(UART_INTR_PARITY_ERR | UART_INTR_FRAM_ERR | UART_INTR_BRK_DET | UART_INTR_RXFIFO_OVF)
+
+/** Error-class interrupts that are meaningful only in RS485 mode. */
+#define UART_ESP32_RS485_ERR_INTR_MASK \
+	(UART_INTR_RS485_PARITY_ERR | UART_INTR_RS485_FRM_ERR | UART_INTR_RS485_CLASH)
+
+#define UART_ESP32_ALL_ERR_INTR_MASK \
+	(UART_ESP32_STD_ERR_INTR_MASK | UART_ESP32_RS485_ERR_INTR_MASK)
 
 struct uart_esp32_config {
 	const struct device *clock_dev;
@@ -159,6 +164,15 @@ struct uart_esp32_data {
 	bool pm_policy_state_on;
 #endif
 };
+
+static inline uint32_t IRAM_ATTR
+uart_esp32_active_err_intr_mask(const struct uart_esp32_data *data)
+{
+	return UART_ESP32_STD_ERR_INTR_MASK |
+	       (data->uart_config.flow_ctrl == UART_CFG_FLOW_CTRL_RS485
+			? UART_ESP32_RS485_ERR_INTR_MASK
+			: 0U);
+}
 
 #if CONFIG_PM
 #define TX_POLL       BIT(0)
@@ -247,6 +261,8 @@ static void uart_esp32_poll_out(const struct device *dev, unsigned char c)
 static int uart_esp32_err_check(const struct device *dev)
 {
 	struct uart_esp32_data *data = dev->data;
+	const uint32_t active_error_mask = uart_esp32_active_err_intr_mask(data);
+	uint32_t hardware_mask;
 	uint32_t mask;
 	int errors = 0;
 
@@ -261,15 +277,17 @@ static int uart_esp32_err_check(const struct device *dev)
 #if CONFIG_UART_INTERRUPT_DRIVEN || CONFIG_UART_ASYNC_API || CONFIG_PM
 	unsigned int key = irq_lock();
 
-	mask = data->isr_error_flags;
+	mask = data->isr_error_flags & active_error_mask;
 	data->isr_error_flags = 0;
-	mask |= uart_hal_get_intsts_mask(&data->hal) & UART_ESP32_ERR_INTR_MASK;
-	uart_hal_clr_intsts_mask(&data->hal, mask & UART_ESP32_ERR_INTR_MASK);
+	hardware_mask = uart_hal_get_intsts_mask(&data->hal) & UART_ESP32_ALL_ERR_INTR_MASK;
+	uart_hal_clr_intsts_mask(&data->hal, hardware_mask);
+	mask |= hardware_mask & active_error_mask;
 
 	irq_unlock(key);
 #else
-	mask = uart_hal_get_intsts_mask(&data->hal);
-	uart_hal_clr_intsts_mask(&data->hal, mask & UART_ESP32_ERR_INTR_MASK);
+	hardware_mask = uart_hal_get_intsts_mask(&data->hal) & UART_ESP32_ALL_ERR_INTR_MASK;
+	uart_hal_clr_intsts_mask(&data->hal, hardware_mask);
+	mask = hardware_mask & active_error_mask;
 #endif
 
 	if (mask & (UART_INTR_PARITY_ERR | UART_INTR_RS485_PARITY_ERR)) {
@@ -589,14 +607,14 @@ static void uart_esp32_irq_err_enable(const struct device *dev)
 {
 	struct uart_esp32_data *data = dev->data;
 
-	uart_hal_ena_intr_mask(&data->hal, UART_ESP32_ERR_INTR_MASK);
+	uart_hal_ena_intr_mask(&data->hal, uart_esp32_active_err_intr_mask(data));
 }
 
 static void uart_esp32_irq_err_disable(const struct device *dev)
 {
 	struct uart_esp32_data *data = dev->data;
 
-	uart_hal_disable_intr_mask(&data->hal, UART_ESP32_ERR_INTR_MASK);
+	uart_hal_disable_intr_mask(&data->hal, UART_ESP32_ALL_ERR_INTR_MASK);
 }
 
 static int uart_esp32_irq_is_pending(const struct device *dev)
@@ -673,7 +691,7 @@ static void IRAM_ATTR uart_esp32_isr(void *arg)
 	/* Save error flags before clearing so that uart_err_check()
 	 * can report them from the user callback.
 	 */
-	data->isr_error_flags |= uart_intr_status & UART_ESP32_ERR_INTR_MASK;
+	data->isr_error_flags |= uart_intr_status & uart_esp32_active_err_intr_mask(data);
 
 	uart_hal_clr_intsts_mask(&data->hal, uart_intr_status);
 
