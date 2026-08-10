@@ -34,6 +34,8 @@
 #include <soc.h>
 #ifdef CONFIG_SOC_ESP32S3_PROCPU
 #include <esp_cpu.h>
+#include <hal/cache_hal.h>
+#include <hal/mmu_hal.h>
 #endif
 #ifdef CONFIG_ESP_FLASH_ASYNC_IPM
 #include <zephyr/drivers/ipm.h>
@@ -360,10 +362,102 @@ static bool aligned_flash_erase(size_t addr, size_t size)
 
 #ifdef CONFIG_MCUBOOT
 #define READ_BUFFER_SIZE 32
-static bool flash_esp32_is_aligned(off_t address, void *buffer, size_t length)
+#define FLASH_ENCRYPTION_WRITE_BLOCK_SIZE 32
+#define FLASH_ENCRYPTION_ERASE_BUFFER_SIZE 256
+
+/* MCUboot is single-threaded on ESP32-S3. Keep the encrypted sector
+ * read-modify-write buffer out of its stack while retaining the ROM API's
+ * 32-byte source alignment requirement.
+ */
+static uint8_t mcuboot_encrypted_write_buf[FLASH_SECTOR_SIZE] __aligned(32);
+
+static void flash_esp32_invalidate_cache(off_t address, size_t length)
 {
-	/* check if address, buffer pointer, and length are 4-byte aligned */
+#ifdef CONFIG_SOC_ESP32S3_PROCPU
+	uint32_t virtual_address = 0;
+
+	mmu_hal_paddr_to_vaddr(0, address, MMU_TARGET_FLASH0, MMU_VADDR_DATA,
+			       &virtual_address);
+	if (virtual_address != 0U) {
+		cache_hal_invalidate_addr(virtual_address, length);
+	}
+#else
+	ARG_UNUSED(address);
+	ARG_UNUSED(length);
+#endif
+}
+
+static bool flash_esp32_is_read_aligned(off_t address, const void *buffer, size_t length)
+{
+	/* ROM reads require 4-byte-aligned source, destination, and length. */
 	return ((address & 3) == 0) && (((uintptr_t)buffer & 3) == 0) && ((length & 3) == 0);
+}
+
+static bool flash_esp32_is_write_aligned(off_t address, const void *buffer, size_t length,
+					 bool encrypted)
+{
+	const size_t write_alignment = encrypted ? FLASH_ENCRYPTION_WRITE_BLOCK_SIZE : 4;
+
+	/* ESP32-S3 encrypted writes are 32-byte address/length operations. The ROM
+	 * source buffer itself only needs its documented 4-byte alignment.
+	 */
+	return IS_ALIGNED(address, write_alignment) && IS_ALIGNED((uintptr_t)buffer, 4) &&
+	       IS_ALIGNED(length, write_alignment);
+}
+
+static int flash_esp32_restore_encrypted_erase(off_t start, size_t len)
+{
+	uint8_t erased_value[FLASH_ENCRYPTION_ERASE_BUFFER_SIZE] __aligned(32);
+
+	if (!IS_ALIGNED(start, FLASH_ENCRYPTION_WRITE_BLOCK_SIZE) ||
+	    !IS_ALIGNED(len, sizeof(erased_value))) {
+		return -EINVAL;
+	}
+
+	memset(erased_value, flash_esp32_parameters.erase_value, sizeof(erased_value));
+	for (size_t offset = 0; offset < len; offset += sizeof(erased_value)) {
+		if (esp_rom_flash_write(start + offset, erased_value, sizeof(erased_value), true) !=
+		    ESP_OK) {
+			return -EIO;
+		}
+	}
+
+	return 0;
+}
+
+static int flash_esp32_write_encrypted(off_t address, const void *buffer, size_t length)
+{
+	const uint8_t *source = buffer;
+
+	while (length > 0) {
+		off_t sector_address = ROUND_DOWN(address, FLASH_SECTOR_SIZE);
+		size_t sector_offset = address - sector_address;
+		size_t chunk_size = MIN(length, FLASH_SECTOR_SIZE - sector_offset);
+
+		/* Encrypted logical 0xff is ciphertext, not a physically erased
+		 * sector. Preserve the complete logical sector, erase it physically,
+		 * merge this write, and encrypt the complete sector again. This is
+		 * the same invariant used by MCUboot's official Espressif port.
+		 */
+		if (esp_rom_flash_read(sector_address, mcuboot_encrypted_write_buf,
+				       sizeof(mcuboot_encrypted_write_buf), true) != ESP_OK) {
+			return -EIO;
+		}
+		memcpy(mcuboot_encrypted_write_buf + sector_offset, source, chunk_size);
+		if (esp_rom_flash_erase_range(sector_address, FLASH_SECTOR_SIZE) != ESP_OK) {
+			return -EIO;
+		}
+		if (esp_rom_flash_write(sector_address, mcuboot_encrypted_write_buf,
+					sizeof(mcuboot_encrypted_write_buf), true) != ESP_OK) {
+			return -EIO;
+		}
+
+		address += chunk_size;
+		source += chunk_size;
+		length -= chunk_size;
+	}
+
+	return 0;
 }
 #endif
 
@@ -382,7 +476,7 @@ static int flash_esp32_read(const struct device *dev, off_t address, void *buffe
 	size_t aligned_size = 0;
 	bool allow_decrypt = esp_efuse_is_flash_encryption_enabled();
 
-	if (flash_esp32_is_aligned(address, buffer, length)) {
+	if (flash_esp32_is_read_aligned(address, buffer, length)) {
 		ret = esp_rom_flash_read(address, buffer, length, allow_decrypt);
 		return (ret == ESP_OK) ? 0 : -EIO;
 	}
@@ -442,14 +536,18 @@ static int flash_esp32_write(const struct device *dev, off_t address, const void
 	int ret = 0;
 
 #ifdef CONFIG_MCUBOOT
-	if (!flash_esp32_is_aligned(address, (void *)buffer, length)) {
+	bool encrypt = esp_efuse_is_flash_encryption_enabled();
+
+	if (!flash_esp32_is_write_aligned(address, buffer, length, encrypt)) {
 		LOG_ERR("Unaligned flash write is not supported");
 		return -EINVAL;
 	}
 
-	bool encrypt = esp_efuse_is_flash_encryption_enabled();
-
-	ret = esp_rom_flash_write(address, (void *)buffer, length, encrypt);
+	ret = encrypt ? flash_esp32_write_encrypted(address, buffer, length)
+		      : esp_rom_flash_write(address, (void *)buffer, length, false);
+	if (ret == 0) {
+		flash_esp32_invalidate_cache(address, length);
+	}
 #else
 	flash_esp32_sem_take(dev);
 
@@ -488,6 +586,17 @@ static int flash_esp32_erase(const struct device *dev, off_t start, size_t len)
 
 #ifdef CONFIG_MCUBOOT
 	ret = esp_rom_flash_erase_range(start, len);
+	if (ret == ESP_OK && esp_efuse_is_flash_encryption_enabled()) {
+		/* An erased physical ciphertext does not decrypt to logical 0xff.
+		 * MCUboot trailers and empty-slot checks require the logical erased
+		 * value, so restore it with aligned encrypted writes, matching the
+		 * official Espressif MCUboot port behavior.
+		 */
+		ret = flash_esp32_restore_encrypted_erase(start, len);
+	}
+	if (ret == 0) {
+		flash_esp32_invalidate_cache(start, len);
+	}
 #else
 	flash_esp32_sem_take(dev);
 
