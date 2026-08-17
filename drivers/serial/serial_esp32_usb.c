@@ -54,13 +54,18 @@ static void serial_esp32_usb_isr(void *arg);
 
 static int serial_esp32_usb_poll_in(const struct device *dev, unsigned char *p_char)
 {
+	uint32_t received;
+
 	if (!usb_serial_jtag_ll_rxfifo_data_available()) {
 		return -1;
 	}
 
-	usb_serial_jtag_ll_read_rxfifo(p_char, 1);
+	received = usb_serial_jtag_ll_read_rxfifo(p_char, 1);
 
-	return 0;
+	/* The endpoint availability bit can change between the check above and
+	 * the FIFO read. Do not report an uninitialised/stale byte as received.
+	 */
+	return received == 1U ? 0 : -1;
 }
 
 static void serial_esp32_usb_poll_out(const struct device *dev, unsigned char c)
