@@ -21,6 +21,8 @@ manifest:
   remotes:
     - name: upstream
       url-base: https://github.com/zephyrproject-rtos
+    - name: umwelt
+      url-base: https://github.com/umwelt-software
     - name: babblesim
       url-base: https://github.com/BabbleSim
 
@@ -329,6 +331,7 @@ manifest:
       groups:
         - crypto
     - name: mcuboot
+      remote: umwelt
       revision: 52b13ebd47f7bdaf4c49fe4f08586bbe14a26767
       path: bootloader/mcuboot
       groups:
