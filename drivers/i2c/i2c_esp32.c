@@ -234,9 +234,22 @@ static void IRAM_ATTR i2c_master_clear_bus(const struct device *dev)
 	i2c_ll_update(data->hal.dev);
 }
 
+static void IRAM_ATTR i2c_esp32_reset_fifo(const struct device *dev);
+
 static void IRAM_ATTR i2c_hw_fsm_reset(const struct device *dev)
 {
 	struct i2c_esp32_data *data = (struct i2c_esp32_data *const)(dev)->data;
+
+	/*
+	 * A timed-out transfer can leave a completion interrupt pending after the
+	 * controller is reset. Quiesce both the peripheral and the software
+	 * completion state before rebuilding the controller so a late IRQ can
+	 * never satisfy the next transfer.
+	 */
+	i2c_ll_disable_intr_mask(data->hal.dev, I2C_LL_INTR_MASK);
+	i2c_ll_clear_intr_mask(data->hal.dev, I2C_LL_INTR_MASK);
+	k_sem_reset(&data->cmd_sem);
+	data->status = I2C_STATUS_IDLE;
 
 #if !I2C_LL_SUPPORT_HW_FSM_RST
 	const struct i2c_esp32_config *config = dev->config;
@@ -256,12 +269,13 @@ static void IRAM_ATTR i2c_hw_fsm_reset(const struct device *dev)
 
 	/* to reset the I2C hw module, we need re-enable the hw */
 	clock_control_off(config->clock_dev, config->clock_subsys);
-	i2c_master_clear_bus(dev);
 	clock_control_on(config->clock_dev, config->clock_subsys);
 
 	i2c_hal_init(&data->hal, config->index);
 
 	i2c_hal_master_init(&data->hal);
+	i2c_esp32_reset_fifo(dev);
+	i2c_master_clear_bus(dev);
 	i2c_ll_disable_intr_mask(data->hal.dev, I2C_LL_INTR_MASK);
 	i2c_ll_clear_intr_mask(data->hal.dev, I2C_LL_INTR_MASK);
 	i2c_ll_set_scl_timing(data->hal.dev, scl_high_period, scl_low_period);
@@ -274,10 +288,13 @@ static void IRAM_ATTR i2c_hw_fsm_reset(const struct device *dev)
 	i2c_ll_master_fsm_rst(data->hal.dev);
 	i2c_master_clear_bus(dev);
 	i2c_hal_master_init(&data->hal);
+	i2c_esp32_reset_fifo(dev);
 	i2c_ll_disable_intr_mask(data->hal.dev, I2C_LL_INTR_MASK);
 	i2c_ll_clear_intr_mask(data->hal.dev, I2C_LL_INTR_MASK);
 #endif
 	i2c_ll_update(data->hal.dev);
+	k_sem_reset(&data->cmd_sem);
+	data->status = I2C_STATUS_IDLE;
 }
 
 static int i2c_esp32_recover(const struct device *dev)
@@ -402,6 +419,9 @@ static int IRAM_ATTR i2c_esp32_transmit(const struct device *dev)
 {
 	struct i2c_esp32_data *data = (struct i2c_esp32_data *const)(dev)->data;
 	int ret = 0;
+
+	/* Discard a stale completion from a transfer that timed out and was reset. */
+	k_sem_reset(&data->cmd_sem);
 
 	/* Start transmission*/
 	i2c_ll_update(data->hal.dev);
@@ -980,6 +1000,7 @@ static void IRAM_ATTR i2c_esp32_isr(void *arg)
 	const struct device *dev = (const struct device *)arg;
 	struct i2c_esp32_data *data = (struct i2c_esp32_data *const)(dev)->data;
 	i2c_intr_event_t evt_type = I2C_INTR_EVENT_ERR;
+	bool transfer_complete = false;
 
 #if I2C_ESP32_TARGET_ENABLED
 	if (data->target_attached && !data->target_in_master_xfer) {
@@ -996,15 +1017,21 @@ static void IRAM_ATTR i2c_esp32_isr(void *arg)
 
 	if (evt_type == I2C_INTR_EVENT_NACK) {
 		data->status = I2C_STATUS_ACK_ERROR;
+		transfer_complete = true;
 	} else if (evt_type == I2C_INTR_EVENT_TOUT) {
 		data->status = I2C_STATUS_TIMEOUT;
+		transfer_complete = true;
 	} else if (evt_type == I2C_INTR_EVENT_ARBIT_LOST) {
 		data->status = I2C_STATUS_TIMEOUT;
+		transfer_complete = true;
 	} else if (evt_type == I2C_INTR_EVENT_TRANS_DONE) {
 		data->status = I2C_STATUS_DONE;
+		transfer_complete = true;
 	}
 
-	k_sem_give(&data->cmd_sem);
+	if (transfer_complete) {
+		k_sem_give(&data->cmd_sem);
+	}
 }
 
 #if I2C_ESP32_TARGET_ENABLED
